@@ -7,3 +7,5 @@ App web de nutrición, pasos y gimnasio, con cuentas por mail y contraseña.
 - `firestore.rules`: reglas de Firebase que limitan a cada persona a sus propios datos.
 
 Se publica con GitHub Pages desde la rama `main`.
+
+Enlace: https://maxiherrera30-dot.github.io/wekratos-Fit/
