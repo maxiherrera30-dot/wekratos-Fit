@@ -114,6 +114,8 @@ label.f input, label.f select { color: var(--text); margin-top: 4px; display: bl
 .authbox .brand { font-size: 28px; } .authbox .brand svg { width: 38px; height: 38px; }
 .authbox h1 { font-size: 20px; font-weight: 650; }
 .authbox form { display: grid; gap: 12px; margin-top: 8px; }
+.gbtn { background: #fff; color: #1F1F1F; border-color: transparent; font-weight: 600; } .gbtn:hover { background: #E8EAED; }
+.or { display: flex; align-items: center; gap: 12px; color: var(--mute); font-size: 13px; } .or::before, .or::after { content: ''; flex: 1; height: 1px; background: var(--line2); }
 #authmsg:empty { display: none; }
 
 /* Nutrición */
@@ -324,7 +326,7 @@ dialog::backdrop { background: rgba(4,5,7,.74); }
 <script>
 'use strict';
 // Datos públicos del servicio de cuentas. null = la app funciona solo en este equipo.
-const CLOUD = {"apiKey": "AIzaSyBeNjCTP9heY6VFMHZ1YvRSd5YakyaWnI8", "projectId": "wekratos-fit"};
+const CLOUD = {"apiKey": "AIzaSyBeNjCTP9heY6VFMHZ1YvRSd5YakyaWnI8", "projectId": "wekratos-fit", "googleClientId": "457250980828-5nm836oglijvco0ns2bsd6o2pq56hc70.apps.googleusercontent.com"};
 /* ==========================================================================
    1. MOTOR DE ANIMACIÓN
    Cada ejercicio se describe con dos posturas (a y b). El esqueleto se resuelve
@@ -1917,7 +1919,7 @@ const cloud = CLOUD && (() => {
   let session = null, token = null, exp = 0, busy = null, again = false, wait = null, status = '', mode = 'login';
 
   const MSG = {
-    EMAIL_EXISTS: 'Ya hay una cuenta con ese mail. Probá ingresar o recuperar la contraseña.',
+    EMAIL_EXISTS: 'Ya hay una cuenta con ese mail. Ingresá con tu contraseña o con Google, o recuperá la contraseña.',
     INVALID_LOGIN_CREDENTIALS: 'El mail o la contraseña no coinciden.', INVALID_PASSWORD: 'El mail o la contraseña no coinciden.', EMAIL_NOT_FOUND: 'El mail o la contraseña no coinciden.',
     INVALID_EMAIL: 'Ese mail no parece válido.', USER_DISABLED: 'Esta cuenta está deshabilitada.',
     TOO_MANY_ATTEMPTS_TRY_LATER: 'Hubo muchos intentos. Esperá unos minutos y probá de nuevo.', QUOTA_EXCEEDED: 'Se alcanzó el límite de mails de hoy. Probá mañana.',
@@ -2048,7 +2050,7 @@ const cloud = CLOUD && (() => {
 
   /* Sesión */
   function open(d) {
-    session = { uid: d.localId, email: d.email, refresh: d.refreshToken, verified: !!d.verified };
+    session = { uid: d.localId, email: d.email, refresh: d.refreshToken, verified: !!(d.verified || d.emailVerified), google: d.providerId === 'google.com' };
     token = d.idToken; exp = Date.now() + (d.expiresIn - 120) * 1000; saveSession(); start();
   }
   function start() {
@@ -2070,15 +2072,52 @@ const cloud = CLOUD && (() => {
     if (!n) return go();
     modal('Hay cambios sin subir', `<p>${plural(n, 'cambio no llegó', 'cambios no llegaron')} a la nube. Si salís ahora se ${n === 1 ? 'pierde' : 'pierden'}.</p><div class="row wrapf" style="justify-content:flex-end"><button class="btn danger" data-act="modal-ok">Salir igual</button><button class="btn pri" data-act="close">Quedarme</button></div>`, go);
   }
+  /* Ingreso con Google: va a la página de Google y vuelve acá con un comprobante firmado */
+  const GKEY = 'wekratos:google', HERE = location.origin + location.pathname.replace(/index\.html$/, '');
+  const rand = () => Array.from(crypto.getRandomValues(new Uint8Array(24)), b => b.toString(16).padStart(2, '0')).join('');
+  async function googleGo(why = 'login') {
+    const raw = rand(), state = rand();
+    const hash = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw))), b => b.toString(16).padStart(2, '0')).join('');
+    localStorage.setItem(GKEY, JSON.stringify({ raw, state, why, uid: session?.uid || null, t: Date.now() }));
+    const q = { client_id: CLOUD.googleClientId, redirect_uri: HERE, response_type: 'id_token', scope: 'openid email', nonce: hash, state };
+    if (session) q.login_hint = session.email; else q.prompt = 'select_account';
+    location.assign((CLOUD.googleHost || 'https://accounts.google.com/o/oauth2/v2/auth') + '?' + new URLSearchParams(q));
+  }
+  async function googleBack() { // devuelve true si esta carga es la vuelta desde Google
+    const h = new URLSearchParams(location.hash.slice(1));
+    if (!h.has('state') || !(h.has('id_token') || h.has('error'))) return false;
+    history.replaceState(null, '', location.pathname);
+    const saved = obj(read(GKEY)); try { localStorage.removeItem(GKEY); } catch { /* nada */ }
+    const s = obj(read(SESSION)), fail = t => { if (s.uid) { session = s; start(); toast(t); } else showAuth('login', t); };
+    if (saved.state !== h.get('state') || Date.now() - saved.t > 6e5) { fail('El ingreso con Google no se completó. Probá de nuevo.'); return true; }
+    if (h.has('error')) { fail(h.get('error') === 'access_denied' ? 'Cancelaste el ingreso con Google.' : 'Google no pudo completar el ingreso. Probá de nuevo.'); return true; }
+    showAuth('login', 'Ingresando con Google…'); $('#authform').inert = true;
+    try {
+      const d = await auth('signInWithIdp', { postBody: new URLSearchParams({ id_token: h.get('id_token'), providerId: 'google.com', nonce: saved.raw }).toString(), requestUri: HERE, returnSecureToken: true, returnIdpCredential: false });
+      if (!d.idToken) throw new ApiError(d.needConfirmation ? 'EMAIL_EXISTS' : 'SIN_CUENTA');
+      if (saved.why === 'delete' && d.localId !== saved.uid) { fail('Elegiste otra cuenta de Google. No se borró nada.'); return true; }
+      d.providerId = 'google.com'; open(d);
+      if (saved.why === 'delete') lastStep();
+    } catch (e) { fail(say(e)); }
+    return true;
+  }
+  function lastStep() {
+    modal('Borrar cuenta', `<p>Se borran ahora la cuenta ${esc(session.email)} y todos sus registros. No se puede deshacer.</p><p id="delmsg" role="alert" style="color:var(--bad)"></p>
+      <div class="row wrapf" style="justify-content:flex-end"><button class="btn ghost" data-act="close">Cancelar</button><button class="btn danger" data-act="modal-ok">Borrar definitivamente</button></div>`, () => destroy(async () => ({ localId: session.uid, idToken: await idToken() })));
+  }
   function removeModal() {
+    if (session.google) return modal('Borrar cuenta', `<p>Se borran tu cuenta y todos tus registros, en la nube y en este equipo. No se puede deshacer. Si querés conservarlos, antes descargá un backup desde Reportes.</p><p class="mute">Primero confirmá que sos vos con Google. Después te preguntamos una última vez.</p>
+      <div class="row wrapf" style="justify-content:flex-end"><button class="btn ghost" data-act="close">Cancelar</button><button class="btn danger" data-act="modal-ok">Seguir con Google</button></div>`, () => googleGo('delete'));
     modal('Borrar cuenta', `<p>Se borran tu cuenta y todos tus registros, en la nube y en este equipo. No se puede deshacer. Si querés conservarlos, antes descargá un backup desde Reportes.</p>
       <label class="f">Escribí tu contraseña para confirmar<input type="password" id="delpass" data-m="p" autocomplete="current-password"></label><p id="delmsg" role="alert" style="color:var(--bad)"></p>
-      <div class="row wrapf" style="justify-content:flex-end"><button class="btn ghost" data-act="close">Cancelar</button><button class="btn danger" data-act="modal-ok">Borrar definitivamente</button></div>`, async () => {
+      <div class="row wrapf" style="justify-content:flex-end"><button class="btn ghost" data-act="close">Cancelar</button><button class="btn danger" data-act="modal-ok">Borrar definitivamente</button></div>`, () => destroy(() => auth('signInWithPassword', { email: session.email, password: $('#delpass').value, returnSecureToken: true })));
+  }
+  async function destroy(proof) {
       const s = session, msg = t => { const m = $('#delmsg'); if (m) m.textContent = t; };
       if (!s || s.closing) return;
       s.closing = true; msg('Borrando…');
       try {
-        const d = await auth('signInWithPassword', { email: s.email, password: $('#delpass').value, returnSecureToken: true });
+        const d = await proof();
         if (d.localId !== s.uid) throw new ApiError('INVALID_LOGIN_CREDENTIALS');
         clearTimeout(wait); if (busy) await busy;
         token = d.idToken; exp = Date.now() + 3000000;
@@ -2090,7 +2129,6 @@ const cloud = CLOUD && (() => {
         await auth('delete', { idToken: token });
         closeModal(); wipe(); showAuth('login', 'Tu cuenta y tus datos se borraron.');
       } catch (e) { s.closing = false; msg(say(e)); }
-    });
   }
 
   /* Pantalla de ingreso */
@@ -2103,6 +2141,7 @@ const cloud = CLOUD && (() => {
     $('.app').hidden = true; const box = $('#auth'); box.hidden = false;
     box.innerHTML = `<div class="authbox"><div class="brand">${$('.brand').innerHTML}</div><p class="mute">Nutrición, pasos y gimnasio en un solo lugar.</p>
       <form class="card" id="authform" novalidate><h1>${T[0]}</h1>
+        ${CLOUD.googleClientId && m !== 'reset' ? `<button type="button" class="btn gbtn" data-act="google"><svg viewBox="0 0 48 48" width="20" height="20" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>Continuar con Google</button><p class="or">o con tu mail</p>` : ''}
         <label class="f">Mail<input type="email" id="email" name="email" autocomplete="username" autocapitalize="none" spellcheck="false" value="${esc(email)}"></label>
         ${m === 'reset' ? '<p class="small mute">Te mandamos un enlace para elegir una nueva.</p>' : `<label class="f">Contraseña<input type="password" id="pass" name="password" autocomplete="${m === 'signup' ? 'new-password' : 'current-password'}"></label>`}
         ${m === 'signup' ? '<p class="small mute">Usá al menos 8 caracteres.</p>' : ''}
@@ -2132,7 +2171,7 @@ const cloud = CLOUD && (() => {
   const mail = async (fn, ok) => { try { await fn(); toast(ok); } catch (e) { toast(say(e)); } };
 
   Object.assign(ACT, {
-    'auth-mode': b => showAuth(b.dataset.v), logout, 'acc-del': removeModal, 'sync-now': sync,
+    'auth-mode': b => showAuth(b.dataset.v), google: () => googleGo().catch(() => toast('No se pudo abrir Google. Revisá que el navegador no bloquee los datos.')), logout, 'acc-del': removeModal, 'sync-now': sync,
     'acc-verify': () => mail(() => sendVerify(), 'Te mandamos el mail. Revisá también el correo no deseado.'),
     'acc-pass': () => mail(() => auth('sendOobCode', { requestType: 'PASSWORD_RESET', email: session.email }), 'Te mandamos un mail para cambiar la contraseña.')
   });
@@ -2143,10 +2182,10 @@ const cloud = CLOUD && (() => {
 
   return {
     touch,
-    boot() { const s = obj(read(SESSION)); if (typeof s.uid === 'string' && typeof s.refresh === 'string') { session = s; start(); } else showAuth('login'); },
-    card: () => session ? `<section class="card" style="margin-top:16px"><h2>Tu cuenta</h2><p>${esc(session.email)}</p><p class="small mute" id="sync" role="status">${esc(status)}</p>
+    async boot() { if (await googleBack()) return; const s = obj(read(SESSION)); if (typeof s.uid === 'string' && typeof s.refresh === 'string') { session = s; start(); } else showAuth('login'); },
+    card: () => session ? `<section class="card" style="margin-top:16px"><h2>Tu cuenta</h2><p>${esc(session.email)}${session.google ? ' <span class="mute">con Google</span>' : ''}</p><p class="small mute" id="sync" role="status">${esc(status)}</p>
       ${session.verified ? '' : '<p class="small" style="margin-top:8px">Falta confirmar tu mail. Confirmalo para poder recuperar la cuenta si olvidás la contraseña.</p>'}
-      <div class="chips" style="margin-top:12px">${session.verified ? '' : '<button class="btn" data-act="acc-verify">Reenviar mail de confirmación</button>'}<button class="btn" data-act="sync-now">Sincronizar ahora</button><button class="btn" data-act="acc-pass">Cambiar contraseña</button><button class="btn" data-act="logout">Cerrar sesión</button><button class="btn ghost danger" data-act="acc-del">Borrar cuenta</button></div></section>` : ''
+      <div class="chips" style="margin-top:12px">${session.verified ? '' : '<button class="btn" data-act="acc-verify">Reenviar mail de confirmación</button>'}<button class="btn" data-act="sync-now">Sincronizar ahora</button>${session.google ? '' : '<button class="btn" data-act="acc-pass">Cambiar contraseña</button>'}<button class="btn" data-act="logout">Cerrar sesión</button><button class="btn ghost danger" data-act="acc-del">Borrar cuenta</button></div></section>` : ''
   };
 })();
 
